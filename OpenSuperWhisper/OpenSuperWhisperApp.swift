@@ -34,7 +34,11 @@ struct OpenSuperWhisperApp: App {
             .environmentObject(appState)
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 450, height: 650)
+        // PERSONAL BRANCH ONLY -- do not upstream. Upstream keeps 450 so that
+        // updating changes nothing for existing users. Note this only applies
+        // when no window frame has been saved yet; SwiftUI persists the frame
+        // automatically, so a previously dragged size wins over this.
+        .defaultSize(width: 900, height: 650)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {}
