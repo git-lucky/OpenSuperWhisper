@@ -1,0 +1,126 @@
+name: Sync with upstream
+
+# Keeps this fork current with Starmel/OpenSuperWhisper:
+#   master   <- fast-forwarded from upstream/master
+#   personal <- master merged in (this branch; carries the fork's own changes)
+#
+# On conflict it opens an issue and fails, leaving `personal` untouched.
+# Lives on `personal` because scheduled workflows only fire from the default
+# branch, and `master` must stay a clean fast-forward mirror of upstream.
+
+on:
+  schedule:
+    - cron: '30 16 * * *'   # 09:30 PDT / 08:30 PST — UTC, no DST adjustment
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout personal
+        uses: actions/checkout@v6
+        with:
+          ref: personal
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/Starmel/OpenSuperWhisper.git
+          git fetch --prune upstream
+
+      - name: Report position
+        id: check
+        run: |
+          BEHIND=$(git rev-list --count origin/master..upstream/master)
+          echo "behind=$BEHIND" >>"$GITHUB_OUTPUT"
+          if [ "$BEHIND" -eq 0 ] && git merge-base --is-ancestor upstream/master HEAD; then
+            echo "up_to_date=true" >>"$GITHUB_OUTPUT"
+            echo "Already current with upstream/master ($(git rev-parse --short upstream/master))."
+          else
+            echo "up_to_date=false" >>"$GITHUB_OUTPUT"
+            echo "upstream/master is $BEHIND commit(s) ahead:"
+            git log --oneline origin/master..upstream/master
+          fi
+
+      - name: Fast-forward master
+        if: steps.check.outputs.up_to_date == 'false' && steps.check.outputs.behind != '0'
+        run: |
+          # A plain push refuses anything that isn't a fast-forward, which is
+          # exactly the guard we want: master must never carry local commits.
+          if ! git push origin upstream/master:master; then
+            echo "::error::master would not fast-forward — it has commits not on upstream."
+            exit 1
+          fi
+
+      - name: Merge master into personal
+        if: steps.check.outputs.up_to_date == 'false'
+        id: merge
+        run: |
+          if git merge --no-edit upstream/master; then
+            git push origin HEAD:personal
+            echo "Merged and pushed personal -> $(git rev-parse --short HEAD)"
+          else
+            {
+              echo "conflicts<<EOF"
+              git diff --name-only --diff-filter=U
+              echo "EOF"
+            } >>"$GITHUB_OUTPUT"
+            git merge --abort
+            echo "::error::Merge conflict — personal left untouched."
+            exit 1
+          fi
+
+      - name: Open a conflict issue
+        if: failure() && steps.merge.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Passed as env, never interpolated into the script body: these are
+          # filenames from upstream's tree and could contain shell metacharacters.
+          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # One open issue at a time; reuse it rather than piling up daily dupes.
+          EXISTING=$(gh issue list --label upstream-sync --state open \
+                       --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            echo "Issue #$EXISTING already open; not filing another."
+            exit 0
+          fi
+
+          gh label create upstream-sync --color B60205 \
+            --description "Automated upstream sync needs attention" 2>/dev/null || true
+
+          SHA=$(git rev-parse --short upstream/master)
+          printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+            'The daily upstream sync could not merge `master` into `personal`.' \
+            '' \
+            "**Upstream head:** \`$SHA\`" \
+            '' \
+            '**Conflicting files:**' \
+            '```' \
+            "$CONFLICTS" \
+            '```' \
+            '' \
+            '`personal` was left untouched — the merge was aborted. Resolve locally:' \
+            '' \
+            '```bash' \
+            'git fetch upstream && git checkout personal && git merge upstream/master' \
+            '```' \
+            "Close this issue once resolved, then see the [failed run]($RUN_URL)." \
+            > body.md
+
+          gh issue create --title "Upstream sync conflict ($SHA)" \
+                          --label upstream-sync --body-file body.md
